@@ -45,6 +45,8 @@ public class MainActivity extends Activity {
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
         settings.setSupportZoom(false);
+        // Let the page play audio (the Green Wind track) on open, without needing a first tap — the site already tries to start it at boot.
+        settings.setMediaPlaybackRequiresUserGesture(false);
 
         // Every link stays inside the app.
         webView.setWebViewClient(new WebViewClient());
