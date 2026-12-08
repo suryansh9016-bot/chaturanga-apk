@@ -83,6 +83,10 @@ jobs:
           #  - the page must exist and be non-trivial
           #  - no absolute CDN URL may remain for the engine: a
           #    stockfish.js fetched from a CDN breaks offline play
+          #  - the web side must keep the Stockfish loader local-only:
+          #    v28.59 patch 1 removed the CDN fallbacks after runs
+          #    #9-#15 failed on this gate; any https stockfish URL in
+          #    the web build fails the run here by design
           #  - no root-absolute asset refs outside /assets/ (they
           #    would 404 under the asset loader's /assets/ mount)
           test -s app/src/main/assets/web/index.html
@@ -157,8 +161,14 @@ jobs:
           echo "--- size ---"; ls -l "$APK"
           echo "--- aapt version ---"
           "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging "$APK" | grep -E "package:|application-label:" || "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$APK" | grep -E "package:|application-label:"
-          VC=$(grep -oP 'versionCode\s*=\s*\K[0-9]+' app/build.gradle | head -1)
-          VN=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle | head -1)
+          # build.gradle uses Groovy DSL (versionCode 2859, no '='),
+          # so do NOT require '=' here. The old patterns matched
+          # nothing, leaving VC/VN empty — the versionCode check then
+          # passed vacuously and the versionName check failed
+          # (run #18: "does not match build.gradle ()").
+          VC=$(grep -oP 'versionCode\s*\K[0-9]+' app/build.gradle | head -1)
+          VN=$(grep -oP 'versionName\s*"\K[^"]+' app/build.gradle | head -1)
+          test -n "$VC" && test -n "$VN" || { echo "::error::could not read versionCode/versionName from build.gradle"; exit 1; }
           echo "build.gradle: versionCode=$VC versionName=$VN"
           VJSON=$(curl -fsS https://suryansh9016-bot.github.io/chaturanga/version.json)
           echo "version.json: $VJSON"
