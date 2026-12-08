@@ -201,7 +201,13 @@ jobs:
           # cd_off - size and end at cd_off - 24.
           eocd = data.rfind(b"PK\x05\x06")
           assert eocd != -1, "EOCD not found"
-          cd_off = struct.unpack_from("<I", data, eocd + 12)[0]
+          # EOCD layout: sig(4) disk(2) cd-disk(2) entries-disk(2)
+          # entries-total(2) cd-SIZE(4) cd-OFFSET(4) comment-len(2).
+          # The offset is at +16, NOT +12 (+12 is the size) — the
+          # old +12 read the size as the offset, so the magic check
+          # failed on EVERY apk, signed or not (runs #21/#22: the
+          # apk was signed all along). Verified against Flute 1.8.18.
+          cd_off = struct.unpack_from("<I", data, eocd + 16)[0]
           magic = b"APK Sig Block 42"
           assert data[cd_off - 16:cd_off] == magic, "APK Signing Block magic not found"
           block_size = struct.unpack_from("<Q", data, cd_off - 24)[0]
