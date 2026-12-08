@@ -2,26 +2,93 @@ plugins {
     id 'com.android.application'
 }
 
+// v28.59 — release signing, fixed keystore so APKs update in place
+// (mirrors Flute's app/build.gradle). The keystore itself is NEVER
+// committed (keystore/ is git-ignored). CI decodes it from the
+// ANDROID_KEYSTORE_BASE64 GitHub secret into a file and passes its
+// path in KEYSTORE_FILE; local builds can use the same env vars or a
+// git-ignored keystore.properties file.
+// If no keystore is configured, the release build simply stays
+// unsigned (Gradle falls back to its default) and the debug build is
+// unaffected. WARNING: the old Chaturanga workflow built DEBUG ONLY,
+// and every CI run generated a fresh debug keystore — a release
+// build signed with the new fixed keystore will NOT install over
+// the debug-signed app on Suryansh's phone. The first release-signed
+// install needs an uninstall first (local-only data is lost;
+// the Firebase-synced profile survives). See the v28.59 native report.
+def keystoreProps = new Properties()
+def keystorePropsFile = rootProject.file("keystore.properties")
+if (keystorePropsFile.exists()) {
+    keystoreProps.load(new FileInputStream(keystorePropsFile))
+}
+def ksFile = System.getenv("KEYSTORE_FILE") ?: keystoreProps.getProperty("KEYSTORE_FILE")
+def ksPassword = System.getenv("KEYSTORE_PASSWORD") ?: keystoreProps.getProperty("KEYSTORE_PASSWORD")
+def ksAlias = System.getenv("KEY_ALIAS") ?: keystoreProps.getProperty("KEY_ALIAS")
+def ksKeyPassword = System.getenv("KEY_PASSWORD") ?: keystoreProps.getProperty("KEY_PASSWORD")
+def hasReleaseKey = ksFile != null && ksPassword != null && ksAlias != null && ksKeyPassword != null && file(ksFile).exists()
+
 android {
     namespace 'com.chaturanga.app'
     compileSdk 34
+
+    // AGP 8 does not generate BuildConfig by default; the updater
+    // bridge reads BuildConfig.VERSION_NAME / VERSION_CODE, so
+    // enable it (Flute run #23 failed to compile without this).
+    buildFeatures {
+        buildConfig = true
+    }
 
     defaultConfig {
         applicationId "com.chaturanga.app"
         minSdk 24
         targetSdk 34
-        versionCode 2
-        versionName "1.1"
+        versionCode 2859
+        versionName "28.59"
+    }
+
+    signingConfigs {
+        if (hasReleaseKey) {
+            release {
+                storeFile file(ksFile)
+                storePassword ksPassword
+                keyAlias ksAlias
+                keyPassword ksKeyPassword
+                storeType "PKCS12"
+            }
+        }
     }
 
     buildTypes {
         release {
             minifyEnabled false
+            if (hasReleaseKey) {
+                signingConfig signingConfigs.release
+            }
         }
+    }
+
+    // v28.59: Stockfish WASM must not be deflate-compressed inside the
+    // APK — WebAssembly streaming compilation needs the raw bytes.
+    // (.mp3 / .ogg / .png are already in aapt2's default noCompress
+    // list; .wasm is not.)
+    aaptOptions {
+        noCompress 'wasm'
     }
 
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+}
+
+dependencies {
+    // v28.59: FileProvider for the in-app updater (ChaturangaBridge
+    // hands the downloaded APK to the system installer as a
+    // content:// URI). 1.13.1 is the version Flute pins.
+    implementation 'androidx.core:core:1.13.1'
+    // v28.59: WebViewAssetLoader — serves the bundled web build from
+    // the https origin https://appassets.android.com so Workers
+    // (Stockfish), WASM, fetch and localStorage behave exactly like
+    // the hosted site. 1.9.0 pairs with compileSdk 34 / AGP 8.5.2.
+    implementation 'androidx.webkit:webkit:1.9.0'
 }
