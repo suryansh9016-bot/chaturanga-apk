@@ -125,18 +125,23 @@ jobs:
       # place instead of forcing an uninstall every time (see Flute's
       # SIGNING.md). The keystore itself is never in the repo: it
       # arrives base64-encoded in the ANDROID_KEYSTORE_BASE64 secret.
-      # If the secret is missing, this step is skipped and only the
-      # debug APK is built (and the release step below fails loudly
-      # rather than uploading an unsigned APK as the update).
+      # NO `if:` on this step: a step-level env var is NOT visible
+      # to the same step's `if:` (GitHub evaluates `if` before the
+      # step env is applied), so `if: env.ANDROID_KEYSTORE_BASE64
+      # != ''` silently skipped the decode even with the secret set
+      # — run #20 then built an UNSIGNED release APK and the strict
+      # cert check rightly failed it. The guard below fails loudly
+      # instead if the secret is really missing.
       - name: Decode release keystore
-        if: env.ANDROID_KEYSTORE_BASE64 != ''
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
+          test -n "$ANDROID_KEYSTORE_BASE64" || { echo "::error::ANDROID_KEYSTORE_BASE64 secret is missing"; exit 1; }
           # Strip ALL whitespace first: the secret was pasted into GitHub's
           # textarea and may carry spaces/newlines from wrapping, which
           # base64 -d rejects as "invalid input" (Flute runs #15/#16).
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > release.keystore
+          test -s release.keystore || { echo "::error::decoded keystore is empty"; exit 1; }
           ls -l release.keystore
           echo "KEYSTORE_FILE=$GITHUB_WORKSPACE/release.keystore" >> $GITHUB_ENV
 
