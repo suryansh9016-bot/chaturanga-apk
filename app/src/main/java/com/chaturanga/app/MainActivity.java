@@ -44,8 +44,16 @@ import androidx.webkit.WebViewAssetLoader;
  * Workers, WASM, fetch, localStorage and normal CORS all behave
  * exactly like the hosted site — the bundled index.html needs NO
  * code changes to run offline, as long as every asset it loads is a
- * relative URL or a root-absolute URL under /assets/ (the workflow
- * mounts the bundle at /assets/, so both spellings resolve).
+ * relative URL (the page has no root-absolute refs). The loader
+ * maps /assets/ to the APK assets root, so the page lives at
+ * /assets/web/index.html and its relative refs resolve under
+ * /assets/web/ (== app/src/main/assets/web/).
+ *
+ * NOTE (run #16 lesson): androidx.webkit 1.9.0 has NO
+ * AssetsPathHandler(Context, String) constructor — only the
+ * one-arg (Context) form, which serves from the assets root.
+ * Do NOT pass "web/" as a second argument; it does not compile.
+ * The /web/ part lives in ASSET_URL instead.
  *
  * The live site is kept only as a one-time fallback: if the bundled
  * page itself fails to load (a broken bundle — should never happen),
@@ -65,8 +73,9 @@ public class MainActivity extends Activity {
     /** Live site — fallback only (see class comment). */
     private static final String SITE_URL = "https://suryansh9016-bot.github.io/chaturanga/";
 
-    /** WebViewAssetLoader origin. The bundle is mounted at /assets/. */
-    private static final String ASSET_URL = "https://appassets.android.com/assets/index.html";
+    /** WebViewAssetLoader origin. /assets/ maps to the APK assets
+     *  root; the bundled page is at /assets/web/index.html. */
+    private static final String ASSET_URL = "https://appassets.android.com/assets/web/index.html";
 
     private static final String WEB_PREFS = "chaturanga_web";
     private static final String KEY_LAST_VERSION_CODE = "last_version_code";
@@ -101,11 +110,12 @@ public class MainActivity extends Activity {
 
         webView = findViewById(R.id.webview);
 
-        // v28.59: the bundle is mounted at /assets/ — the page lives at
-        // /assets/index.html and every relative (or /assets/-absolute)
-        // reference inside it resolves into app/src/main/assets/web/.
+        // v28.59: the bundle lives in app/src/main/assets/web/ and
+        // the one-arg AssetsPathHandler serves from the assets root —
+        // so the page is /assets/web/index.html and every relative
+        // reference inside it resolves under /assets/web/.
         assetLoader = new WebViewAssetLoader.Builder()
-                .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this, "web/"))
+                .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
                 .build();
 
         // v28.59: a new APK carries a new web build. The WebView HTTP
