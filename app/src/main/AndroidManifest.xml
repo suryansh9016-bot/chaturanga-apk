@@ -1,7 +1,37 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- v28.59 — PROPOSED replacement for the repo manifest.
+     Additions vs the v28.57 manifest (Dec 2, 2026):
+       * ACCESS_NETWORK_STATE — ChaturangaBridge.isOnline().
+       * REQUEST_INSTALL_PACKAGES — in-app updater (Flute v1.9.17).
+       * <queries> for the APK installer intent — without it Android
+         11+ package visibility makes the installer unresolvable
+         (Flute 1.8.15 BUG 3, user's Android 11 phone).
+       * FileProvider (com.chaturanga.app.fileprovider) serving the
+         downloaded update APK from the app's external Downloads dir.
+     Everything else is unchanged (same activity, same theme, same
+     fullscreen / singleTask behaviour). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- v28.59: in-app updates — the app downloads its own new APK
+         and fires the system installer. Android 8+ additionally needs
+         the per-source "Install unknown apps" toggle, checked at
+         runtime via PackageManager.canRequestPackageInstalls(). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <!-- v28.59 (Flute 1.8.15 BUG 3): Android 11+ package visibility —
+         without this the system installer is invisible to the app, so
+         the ACTION_VIEW install intent cannot resolve
+         (ActivityNotFoundException) on API 30+. Declaring the intent
+         (not a package) keeps it working whatever installer the
+         device ships. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="application/vnd.android.package-archive" />
+        </intent>
+    </queries>
 
     <application
         android:allowBackup="true"
@@ -21,6 +51,19 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- v28.59: FileProvider for the in-app updater — the
+             downloaded APK lives in the app's external Downloads dir
+             (getExternalFilesDir(DIRECTORY_DOWNLOADS)/chaturanga-latest.apk). -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="com.chaturanga.app.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
     </application>
 
