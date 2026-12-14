@@ -6,6 +6,10 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -87,6 +91,19 @@ public class MainActivity extends Activity {
     private WebViewAssetLoader assetLoader;
     private boolean pageReady = false;
     private boolean triedLiveFallback = false;
+    // v28.61 offline fix (Flute pattern): never show the raw Android
+    // "Web page not available" page. Any main-frame load failure shows
+    // a Chaturanga-styled offline screen with Retry + "Open offline
+    // app" (the bundled build), and auto-retries when connectivity
+    // returns. Root cause of the raw page: onReceivedError did
+    // nothing when offline, so a restored/external main-frame URL
+    // (live-site fallback, Lichess OAuth, process-death restore)
+    // failing with ERR_INTERNET_DISCONNECTED fell through to the
+    // WebView's built-in error page.
+    private boolean offlineScreenShowing = false;
+    private String offlineRetryUrl = null;
+    private boolean triedBundledRetry = false;
+    private ConnectivityManager.NetworkCallback networkCallback = null;
     private ValueCallback<Uri[]> pendingFileChooserCallback = null;
 
     @Override
@@ -222,30 +239,142 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                pageReady = true;
+                if (url != null && !url.startsWith("data:")
+                        && !url.startsWith("about:")) {
+                    pageReady = true;
+                    offlineScreenShowing = false;
+                    if (url.startsWith(ASSET_URL)) {
+                        triedBundledRetry = false;
+                    }
+                }
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request,
                                         android.webkit.WebResourceError error) {
-                // The bundled page itself failed to load — should never
-                // happen (the files ship inside the APK). One fallback
-                // to the live site when online, so a broken bundle
-                // still opens instead of a dead screen. Offline, the
-                // page's own error state is all there is; do not loop.
-                if (request.isForMainFrame() && !triedLiveFallback
-                        && bridge != null && bridge.isOnline()) {
-                    triedLiveFallback = true;
-                    view.loadUrl(SITE_URL);
+                if (!request.isForMainFrame()) return;
+                String url = request.getUrl() != null
+                        ? request.getUrl().toString() : "";
+                if (url.startsWith("data:") || url.startsWith("about:")) return;
+                if (url.startsWith("https://appassets.android.com/")) {
+                    // Bundled page failed — retry it once (transient
+                    // asset-loader hiccup), then live site if online,
+                    // else the styled offline screen. Never the raw
+                    // Android error page.
+                    if (!triedBundledRetry) {
+                        triedBundledRetry = true;
+                        view.loadUrl(ASSET_URL);
+                    } else if (!triedLiveFallback && bridge != null
+                            && bridge.isOnline()) {
+                        triedLiveFallback = true;
+                        view.loadUrl(SITE_URL);
+                    } else {
+                        showOfflineScreen(view, ASSET_URL);
+                    }
+                } else {
+                    // External main frame (live fallback, Lichess
+                    // OAuth, restored URL) failed — styled offline
+                    // screen immediately, with Retry for this URL and
+                    // a button into the bundled offline app.
+                    showOfflineScreen(view, url.isEmpty() ? ASSET_URL : url);
+                }
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view,
+                                            WebResourceRequest request,
+                                            android.webkit.WebResourceResponse response) {
+                if (!request.isForMainFrame()) return;
+                String url = request.getUrl() != null
+                        ? request.getUrl().toString() : "";
+                if (response.getStatusCode() >= 400
+                        && url.startsWith("https://appassets.android.com/")) {
+                    showOfflineScreen(view, ASSET_URL);
                 }
             }
         });
+
+        registerNetworkCallback();
 
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState);
         } else {
             webView.loadUrl(ASSET_URL);
         }
+    }
+
+
+    /** Chaturanga-styled offline screen (Winter colours) shown
+     *  instead of the raw Android error page. Retry reloads the
+     *  failed URL; the second button opens the bundled app, which
+     *  works fully offline. Auto-retry fires from the network
+     *  callback when connectivity returns. */
+    private void showOfflineScreen(WebView view, String retryUrl) {
+        offlineScreenShowing = true;
+        offlineRetryUrl = retryUrl;
+        String retry = retryUrl.replace("\\", "\\\\").replace("'", "\\'");
+        String openAppButton = ASSET_URL.equals(retryUrl) ? ""
+                : "<button class=\"ghost\" onclick=\"location.href='"
+                        + ASSET_URL + "'\">Open Chaturanga offline</button>";
+        String html = "<!doctype html><html><head><meta charset=\"utf-8\">"
+                + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                + "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;"
+                + "justify-content:center;background:#1E2D3D;color:#fff;"
+                + "font-family:sans-serif;padding:24px;box-sizing:border-box}"
+                + ".card{background:rgba(49,85,138,.57);border:1.5px solid rgba(160,200,240,.55);"
+                + "border-radius:16px;padding:28px 24px;text-align:center;max-width:340px;width:100%}"
+                + "h1{font-size:22px;margin:0 0 8px}p{color:#cfe3f5;font-size:15px;line-height:1.45;margin:0 0 20px}"
+                + "button{display:block;width:100%;padding:14px;border:0;border-radius:12px;"
+                + "font-size:16px;font-weight:700;margin-top:10px;background:#75B9F5;color:#0d2138}"
+                + "button.ghost{background:transparent;color:#fff;border:1.5px solid rgba(160,200,240,.7)}"
+                + "</style></head><body><div class=\"card\"><h1>You're offline</h1>"
+                + "<p>Chaturanga couldn't reach the internet. Bot, coach and "
+                + "puzzles work offline in the app.</p>"
+                + "<button onclick=\"location.href='" + retry + "'\">Retry</button>"
+                + openAppButton
+                + "</div></body></html>";
+        view.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
+    }
+
+    /** Auto-retry the failed page when connectivity returns while
+     *  the offline screen is showing (Flute pattern). */
+    private void registerNetworkCallback() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    runOnUiThread(() -> {
+                        if (offlineScreenShowing && webView != null
+                                && offlineRetryUrl != null) {
+                            offlineScreenShowing = false;
+                            webView.loadUrl(offlineRetryUrl);
+                        }
+                    });
+                }
+            };
+            NetworkRequest req = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build();
+            cm.registerNetworkCallback(req, networkCallback);
+        } catch (Exception ignored) {
+            // Auto-retry is best-effort; the Retry button still works.
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        try {
+            if (networkCallback != null) {
+                ConnectivityManager cm = (ConnectivityManager)
+                        getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(networkCallback);
+            }
+        } catch (Exception ignored) {
+        }
+        super.onDestroy();
     }
 
     /** One WebView-cache clear per installed versionCode, before the
@@ -329,7 +458,12 @@ public class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     @Override
     public void onBackPressed() {
-        if (webView != null && webView.canGoBack()) {
+        if (offlineScreenShowing && webView != null) {
+            // Back from the offline screen goes to the bundled app,
+            // not back into the failed external page.
+            offlineScreenShowing = false;
+            webView.loadUrl(ASSET_URL);
+        } else if (webView != null && webView.canGoBack()) {
             webView.goBack();
         } else {
             super.onBackPressed();
