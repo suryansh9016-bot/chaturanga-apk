@@ -24,7 +24,10 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import androidx.webkit.ServiceWorkerClientCompat;
+import androidx.webkit.ServiceWorkerControllerCompat;
 import androidx.webkit.WebViewAssetLoader;
+import androidx.webkit.WebViewFeature;
 
 /**
  * Chaturanga v28.59 — OFFLINE-FIRST.
@@ -134,6 +137,34 @@ public class MainActivity extends Activity {
         assetLoader = new WebViewAssetLoader.Builder()
                 .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
                 .build();
+
+        // v28.62 ROOT-CAUSE FIX (raw "Web page not available /
+        // ERR_NAME_NOT_RESOLVED" on open): service-worker fetches do
+        // NOT go through WebViewClient.shouldInterceptRequest. The
+        // bundled page used to register sw.js inside the APK; its
+        // precache + navigation fetches for appassets.android.com
+        // escaped to the real network, DNS-failed, the cache stayed
+        // empty, and the SW navigation fallback resolved undefined
+        // -> raw Android error page, with onReceivedError never
+        // firing for the SW-handled navigation. Two fixes: (1) web
+        // side no longer registers a SW when ChaturangaNative exists
+        // and unregisters any older one; (2) here, route any SW
+        // request (e.g. a worker installed by an older APK, still
+        // controlling the first load after update) through the same
+        // asset loader, so it is served from the bundle and can
+        // never DNS-fail.
+        if (WebViewFeature.isFeatureSupported(
+                WebViewFeature.SERVICE_WORKER_BASIC_USAGE)) {
+            ServiceWorkerControllerCompat.getInstance()
+                    .setServiceWorkerClient(new ServiceWorkerClientCompat() {
+                        @Override
+                        public WebResourceResponse shouldInterceptRequest(
+                                WebResourceRequest request) {
+                            return assetLoader.shouldInterceptRequest(
+                                    request.getUrl());
+                        }
+                    });
+        }
 
         // v28.59: a new APK carries a new web build. The WebView HTTP
         // cache can hold stale https responses (version.json, Lichess
@@ -277,6 +308,26 @@ public class MainActivity extends Activity {
                     // screen immediately, with Retry for this URL and
                     // a button into the bundled offline app.
                     showOfflineScreen(view, url.isEmpty() ? ASSET_URL : url);
+                }
+            }
+
+            // Pre-API-23 overload (minSdk 24, belt-and-braces): same
+            // rule — never the raw Android error page.
+            @SuppressWarnings("deprecation")
+            @Override
+            public void onReceivedError(WebView view, int errorCode,
+                                        String description, String failingUrl) {
+                if (failingUrl == null || failingUrl.startsWith("data:")
+                        || failingUrl.startsWith("about:")) return;
+                if (failingUrl.startsWith("https://appassets.android.com/")) {
+                    if (!triedBundledRetry) {
+                        triedBundledRetry = true;
+                        view.loadUrl(ASSET_URL);
+                    } else {
+                        showOfflineScreen(view, ASSET_URL);
+                    }
+                } else {
+                    showOfflineScreen(view, failingUrl);
                 }
             }
 
