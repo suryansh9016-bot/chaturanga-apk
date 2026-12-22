@@ -24,6 +24,13 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.InputStream;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+
 import androidx.webkit.ServiceWorkerClientCompat;
 import androidx.webkit.ServiceWorkerControllerCompat;
 import androidx.webkit.WebViewAssetLoader;
@@ -126,6 +133,19 @@ public class MainActivity extends Activity {
             getWindow().setNavigationBarContrastEnforced(false);
         }
 
+        // v28.63: kill any service worker an older APK registered,
+        // BEFORE the WebView exists. v28.62 relied on the SW client
+        // intercept + web-side unregister, but on Suryansh's phone the
+        // old worker still controlled the first navigation, its fetch
+        // escaped to the real network, appassets.android.com
+        // DNS-failed (ERR_NAME_NOT_RESOLVED), onReceivedError never
+        // fired for the SW-handled navigation, and the raw Android
+        // error page showed on open. Deleting the SW registration +
+        // CacheStorage dirs once per versionCode removes the worker
+        // itself; localStorage (profile, saved games) is a different
+        // directory and is NOT touched.
+        purgeServiceWorkerStorageOnce();
+
         setContentView(R.layout.activity_main);
 
         webView = findViewById(R.id.webview);
@@ -160,8 +180,7 @@ public class MainActivity extends Activity {
                         @Override
                         public WebResourceResponse shouldInterceptRequest(
                                 WebResourceRequest request) {
-                            return assetLoader.shouldInterceptRequest(
-                                    request.getUrl());
+                            return interceptAppAsset(request.getUrl());
                         }
                     });
         }
@@ -264,7 +283,12 @@ public class MainActivity extends Activity {
                                                               WebResourceRequest request) {
                 // Serve bundled files from the APK; anything else
                 // (Lichess, Firebase, version.json) passes through to
-                // the network untouched.
+                // the network untouched. appassets.android.com is a
+                // fake domain: NEVER return null for it, null means
+                // "load from network" and DNS fails with the raw
+                // Android error page (v28.62 phone bug).
+                WebResourceResponse r = interceptAppAsset(request.getUrl());
+                if (r != null) return r;
                 return assetLoader.shouldInterceptRequest(request.getUrl());
             }
 
@@ -354,6 +378,102 @@ public class MainActivity extends Activity {
         }
     }
 
+
+
+    /** v28.63 manual appassets serving. Returns a response for EVERY
+     *  appassets.android.com request (file from APK assets, or 404),
+     *  null only for real external hosts. This bypasses both the
+     *  asset loader's null-on-miss and any service worker. */
+    private WebResourceResponse interceptAppAsset(Uri uri) {
+        if (uri == null || !"appassets.android.com".equals(uri.getHost())) {
+            return null;
+        }
+        String path = uri.getPath() == null ? "" : uri.getPath();
+        // /assets/web/index.html -> web/index.html in APK assets.
+        String assetPath = path.startsWith("/assets/")
+                ? path.substring("/assets/".length()) : path;
+        if (assetPath.isEmpty() || assetPath.endsWith("/")) {
+            assetPath += "index.html";
+        }
+        try {
+            InputStream in = getAssets().open(assetPath);
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Cache-Control", "no-store");
+            return new WebResourceResponse(mimeFor(assetPath), "UTF-8",
+                    200, "OK", headers, in);
+        } catch (Exception e) {
+            // Missing bundled file: a clean 404 the page can handle,
+            // never a DNS escape to the raw Android error page.
+            return new WebResourceResponse("text/plain", "UTF-8",
+                    404, "Not Found", new HashMap<>(),
+                    new ByteArrayInputStream(new byte[0]));
+        }
+    }
+
+    private static String mimeFor(String path) {
+        String p = path.toLowerCase(Locale.US);
+        if (p.endsWith(".html")) return "text/html";
+        if (p.endsWith(".js")) return "text/javascript";
+        if (p.endsWith(".css")) return "text/css";
+        if (p.endsWith(".json")) return "application/json";
+        if (p.endsWith(".wasm")) return "application/wasm";
+        if (p.endsWith(".webp")) return "image/webp";
+        if (p.endsWith(".png")) return "image/png";
+        if (p.endsWith(".jpg") || p.endsWith(".jpeg")) return "image/jpeg";
+        if (p.endsWith(".svg")) return "image/svg+xml";
+        if (p.endsWith(".ico")) return "image/x-icon";
+        if (p.endsWith(".mp3")) return "audio/mpeg";
+        if (p.endsWith(".ogg")) return "audio/ogg";
+        if (p.endsWith(".woff2")) return "font/woff2";
+        if (p.endsWith(".woff")) return "font/woff";
+        if (p.endsWith(".txt") || p.endsWith(".md")) return "text/plain";
+        return "application/octet-stream";
+    }
+
+    /** Delete service-worker registration + CacheStorage dirs once
+     *  per versionCode, before the WebView is created. Only dirs
+     *  literally named "Service Worker" / "CacheStorage" under
+     *  app_webview are removed; Local Storage, IndexedDB and
+     *  databases (profile, saved games, settings) stay. */
+    private void purgeServiceWorkerStorageOnce() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(WEB_PREFS, Context.MODE_PRIVATE);
+            int current = BuildConfig.VERSION_CODE;
+            if (prefs.getInt("sw_purged_for", -1) == current) return;
+            File root = new File(getApplicationInfo().dataDir, "app_webview");
+            deleteNamedDirs(root, 0);
+            prefs.edit().putInt("sw_purged_for", current).apply();
+        } catch (Exception ignored) {
+            // A failed purge must never block launch; the manual
+            // intercept still serves every appassets request.
+        }
+    }
+
+    private void deleteNamedDirs(File dir, int depth) {
+        if (dir == null || depth > 4 || !dir.isDirectory()) return;
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        for (File k : kids) {
+            if (!k.isDirectory()) continue;
+            String n = k.getName();
+            if ("Service Worker".equals(n) || "CacheStorage".equals(n)) {
+                deleteRecursively(k);
+            } else {
+                deleteNamedDirs(k, depth + 1);
+            }
+        }
+    }
+
+    private void deleteRecursively(File f) {
+        try {
+            if (f.isDirectory()) {
+                File[] kids = f.listFiles();
+                if (kids != null) for (File k : kids) deleteRecursively(k);
+            }
+            f.delete();
+        } catch (Exception ignored) {
+        }
+    }
 
     /** Chaturanga-styled offline screen (Winter colours) shown
      *  instead of the raw Android error page. Retry reloads the

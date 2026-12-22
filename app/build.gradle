@@ -42,8 +42,8 @@ android {
         applicationId "com.chaturanga.app"
         minSdk 24
         targetSdk 34
-        versionCode 2862
-        versionName "28.62"
+        versionCode 2863
+        versionName "28.63"
     }
 
     signingConfigs {
