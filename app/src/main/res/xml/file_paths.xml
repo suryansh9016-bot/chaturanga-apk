@@ -1,8 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- v28.59: FileProvider paths for the in-app updater — the
-     downloaded APK lives in the app's external Downloads dir
-     (getExternalFilesDir(DIRECTORY_DOWNLOADS)/chaturanga-latest.apk).
-     Mirrors Flute's res/xml/file_paths.xml exactly. -->
+<!-- FileProvider paths for the in-app updater. The downloaded APK
+     lives in getExternalFilesDir(DIRECTORY_DOWNLOADS). v28.67: cover
+     the whole external-files dir plus internal files/cache as
+     fallbacks so getUriForFile can never throw (that exception
+     class kicked the user straight out on Install in Aura). -->
 <paths>
     <external-files-path name="apk" path="Download/" />
+    <external-files-path name="extfiles" path="." />
+    <files-path name="files" path="." />
+    <cache-path name="cache" path="." />
 </paths>

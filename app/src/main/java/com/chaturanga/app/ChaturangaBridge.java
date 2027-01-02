@@ -7,6 +7,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -168,7 +170,14 @@ public class ChaturangaBridge {
             int code = a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE)
                     .getInt(KEY_DOWNLOADED_VERSION, 0);
             File f = downloadedApkFile(a);
-            return (code > 0 && f != null && f.exists()) ? code : 0;
+            // v28.67: trust the file, not the pref. A stale/wrong
+            // download (Pages lag served the previous APK while
+            // version.json already said the new code) was recorded
+            // as the new version; Install then handed the installer
+            // a same/older APK, which just kicked the user back out
+            // with no update and no explanation.
+            int actual = archiveVersionCode(a, f);
+            return (code > 0 && actual == code) ? code : 0;
         } catch (Exception ignored) {
             return 0;
         }
@@ -177,6 +186,35 @@ public class ChaturangaBridge {
     private File downloadedApkFile(Context ctx) {
         File dir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
         return dir == null ? null : new File(dir, APK_FILE_NAME);
+    }
+
+    /** versionCode inside an APK file, or 0 when it is missing,
+     *  unreadable, or not Chaturanga at all. */
+    private int archiveVersionCode(Context ctx, File apk) {
+        try {
+            if (apk == null || !apk.exists() || apk.length() == 0) return 0;
+            PackageInfo info = ctx.getPackageManager()
+                    .getPackageArchiveInfo(apk.getAbsolutePath(), 0);
+            if (info == null || !"com.chaturanga.app".equals(info.packageName)) return 0;
+            return info.versionCode;
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    private boolean canInstall(Context ctx) {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+                || ctx.getPackageManager().canRequestPackageInstalls();
+    }
+
+    private void openInstallPermissionSettings(Context ctx) {
+        try {
+            Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + ctx.getPackageName()));
+            settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(settings);
+        } catch (Exception ignored) {
+        }
     }
 
     /** Download the update APK and install it. Progress comes back
@@ -202,24 +240,31 @@ public class ChaturangaBridge {
     }
 
     private void startApkDownload(MainActivity a, String url) {
-        // Android 8+ (API 26): the per-source "Install unknown apps"
-        // toggle gates every install. canRequestPackageInstalls() is
-        // API 26+ so the SDK check is required (minSdk is 24).
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                && !a.getPackageManager().canRequestPackageInstalls()) {
-            sendUpdateResult("needs-permission", null);
-            try {
-                Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:" + a.getPackageName()));
-                settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                a.startActivity(settings);
-            } catch (Exception ignored) {
-                // Settings screen failed to open — the web already
-                // shows the one-line explanation; the user can retry.
-            }
-            return;
-        }
         try {
+            // v28.67: already-downloaded valid file = Install it,
+            // never re-download over it. Re-enqueueing onto the same
+            // destination made DownloadManager write a renamed copy
+            // while Install kept opening the old file.
+            File existing = downloadedApkFile(a);
+            if (pendingUpdateVersionCode > 0
+                    && archiveVersionCode(a, existing) == pendingUpdateVersionCode) {
+                a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
+                        .putInt(KEY_DOWNLOADED_VERSION, pendingUpdateVersionCode).apply();
+                if (!canInstall(a)) {
+                    sendUpdateResult("needs-permission", null);
+                    openInstallPermissionSettings(a);
+                    return;
+                }
+                if (fireInstallIntent(a)) sendUpdateResult("installing", null);
+                else sendUpdateResult("downloaded", null);
+                return;
+            }
+            // Wrong/stale file: remove it so the fresh download lands
+            // at the exact path Install opens.
+            if (existing != null && existing.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                existing.delete();
+            }
             DownloadManager dm = (DownloadManager) a.getSystemService(Context.DOWNLOAD_SERVICE);
             if (dm == null) {
                 sendUpdateResult("failed", "Downloads are unavailable on this device.");
@@ -232,11 +277,6 @@ public class ChaturangaBridge {
             req.setDestinationInExternalFilesDir(a, Environment.DIRECTORY_DOWNLOADS, APK_FILE_NAME);
             req.setMimeType("application/vnd.android.package-archive");
             updateDownloadId = dm.enqueue(req);
-            // Flute 1.8.15 (BUG 3): persist the id + version BEFORE
-            // the download can outlive us. The dynamic receiver below
-            // dies with the process (swipe-away, low-memory kill);
-            // only this record lets the next launch find the finished
-            // file and offer Install instead of a second download.
             a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
                     .putLong(KEY_PENDING_DOWNLOAD_ID, updateDownloadId)
                     .putInt(KEY_PENDING_VERSION, pendingUpdateVersionCode).apply();
@@ -318,6 +358,24 @@ public class ChaturangaBridge {
             // backgrounded download completes, and the prefs file is
             // the same either way. Clear the pending record too — this
             // download is done.
+            // v28.67: verify the bytes that actually arrived. If the
+            // server handed us a previous APK, say so in the app and
+            // drop the file instead of letting the installer kick
+            // the user out on a downgrade/same-version install.
+            int actualCode = archiveVersionCode(ctx, downloadedApkFile(ctx));
+            if (pendingUpdateVersionCode > 0 && actualCode != pendingUpdateVersionCode) {
+                ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
+                        .remove(KEY_PENDING_DOWNLOAD_ID)
+                        .remove(KEY_PENDING_VERSION)
+                        .remove(KEY_DOWNLOADED_VERSION).apply();
+                File bad = downloadedApkFile(ctx);
+                if (bad != null && bad.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    bad.delete();
+                }
+                sendUpdateResult("failed", "The downloaded file was not the new version yet. Wait a minute and tap update again.");
+                return;
+            }
             SharedPreferences prefs = ctx.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE);
             SharedPreferences.Editor ed = prefs.edit();
             if (pendingUpdateVersionCode > 0) {
@@ -336,7 +394,10 @@ public class ChaturangaBridge {
                 sendUpdateResult("downloaded", null);
                 return;
             }
-            if (!fireInstallIntent(ctx)) {
+            if (!canInstall(ctx)) {
+                sendUpdateResult("needs-permission", null);
+                openInstallPermissionSettings(ctx);
+            } else if (!fireInstallIntent(ctx)) {
                 sendUpdateResult("downloaded", null);
             } else {
                 sendUpdateResult("installing", null);
@@ -356,8 +417,25 @@ public class ChaturangaBridge {
             return;
         }
         a.runOnUiThread(() -> {
+            File apk = downloadedApkFile(a);
+            int actual = archiveVersionCode(a, apk);
+            if (actual <= BuildConfig.VERSION_CODE) {
+                if (apk != null && apk.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    apk.delete();
+                }
+                a.getSharedPreferences(UPDATE_PREFS, Context.MODE_PRIVATE).edit()
+                        .remove(KEY_DOWNLOADED_VERSION).apply();
+                sendUpdateResult("failed", "That downloaded file was not a newer version. Tap update to download it again.");
+                return;
+            }
+            if (!canInstall(a)) {
+                sendUpdateResult("needs-permission", null);
+                openInstallPermissionSettings(a);
+                return;
+            }
             if (!fireInstallIntent(a)) {
-                sendUpdateResult("failed", "The downloaded update is gone. Try downloading again.");
+                sendUpdateResult("failed", "Could not open the installer. The update is still downloaded — tap Install again.");
             } else {
                 sendUpdateResult("installing", null);
             }
